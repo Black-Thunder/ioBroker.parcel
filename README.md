@@ -57,6 +57,24 @@ The sent flag survives adapter restarts and resets once the quota returns to at 
 
 Enable in instance settings and enter e.g. `telegram.0`
 
+### Abokiste (Biodeliver)
+
+Paste the full `https://sendungsverfolgung.biodeliver.de/?s=…` link into
+`parcel.0.abokiste.trackingLink` in ioBroker Objects. The adapter updates the shipment
+immediately and then every five minutes, independently of the instance's polling interval.
+Abokiste tracking works without an account on another provider.
+
+- `parcel.0.abokiste.status` shows the delivery status or a fetch error.
+- `parcel.0.abokiste.remainingStops` shows the approximate number of stops if Biodeliver
+  reports it, or `null` if the count is unavailable.
+- The shipment appears in `allProviderJson` and in `inDelivery` while it is out for
+  delivery. During a fetch error the lists retain the last known shipment until the next
+  successful refresh, with the stop count cleared.
+
+After delivery the adapter clears the link and stops polling. The running instance keeps
+the final status visible until another delivery is entered or the link state is explicitly
+cleared by the user. Each instance tracks one Abokiste link at a time.
+
 ## Vis
 
 **Show parcels in a Vis table**

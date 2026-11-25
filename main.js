@@ -24,6 +24,8 @@ const dhlDecrypt = require('./lib/dhldecrypt');
 const { loginDhlNew: dhlLoginNew } = require('./lib/dhlLogin');
 const { loginDPD: dpdLoginSoap, fetchDPDParcels: dpdFetchParcels } = require('./lib/dpdLogin');
 const { classifyGlsDeliveryStatus } = require('./lib/glsStatus');
+const { getTrackingUrl, parseTrackingPage } = require('./lib/abokiste');
+
 class Parcel extends utils.Adapter {
   /**
    * @param {Partial<utils.AdapterOptions>} [options={}]
@@ -185,20 +187,27 @@ class Parcel extends utils.Adapter {
     this.updateInterval = null;
     this.reLoginTimeout = null;
     this.refreshTokenTimeout = null;
+    await this.createAbokisteStates();
+    this.abokisteStatesReady = true;
+    this.abokisteFirstStart = true;
     this.subscribeStates('*');
 
-    if (Object.keys(this.sessions).length > 0) {
-      this.log.debug('Starting updateProvider with sessions: ' + JSON.stringify(Object.keys(this.sessions)));
-      await this.updateProvider();
-      this.updateInterval = setInterval(async () => {
-        this.firstStart = false;
+    this.log.debug('Starting updateProvider with sessions: ' + JSON.stringify(Object.keys(this.sessions)));
+    await Promise.all([
+      this.updateProvider(),
+      this.refreshAbokiste().finally(() => { this.abokisteFirstStart = false; }),
+    ]);
+    this.updateInterval = setInterval(async () => {
+      this.firstStart = false;
+      if (Object.keys(this.sessions).length > 0) {
         await this.updateProvider();
-      }, this.config.interval * 60 * 1000);
+      }
+    }, this.config.interval * 60 * 1000);
+
+    if (Object.keys(this.sessions).length > 0) {
       this.refreshTokenInterval = setInterval(() => {
         this.refreshToken();
       }, 29 * 60 * 1000);
-    } else {
-      this.log.warn('No login session found');
     }
   }
   async loginDhlNew() {
@@ -1618,7 +1627,150 @@ class Parcel extends utils.Adapter {
         this.logAxiosError('17Track/login', error);
       });
   }
-  async updateProvider() {
+  async createAbokisteStates() {
+    await this.setObjectNotExistsAsync('abokiste', {
+      type: 'channel',
+      common: { name: 'Abokiste' },
+      native: {},
+    });
+    await this.setObjectNotExistsAsync('abokiste.trackingLink', {
+      type: 'state',
+      common: { name: 'Biodeliver tracking link', type: 'string', role: 'text', read: true, write: true, def: '' },
+      native: {},
+    });
+    await this.setObjectNotExistsAsync('abokiste.status', {
+      type: 'state',
+      common: { name: 'Abokiste delivery status', type: 'string', role: 'text', read: true, write: false },
+      native: {},
+    });
+    await this.setObjectNotExistsAsync('abokiste.remainingStops', {
+      type: 'state',
+      common: { name: 'Remaining stops', type: 'number', role: 'value', read: true, write: false, min: 0 },
+      native: {},
+    });
+  }
+
+  setAbokistePolling(active) {
+    if (active && !this.abokistePollInterval) {
+      this.abokistePollInterval = setInterval(
+        () => this.refreshAbokiste().catch(() => this.log.warn('Abokiste: tracking update failed')),
+        5 * 60 * 1000,
+      );
+    } else if (!active && this.abokistePollInterval) {
+      clearInterval(this.abokistePollInterval);
+      this.abokistePollInterval = null;
+    }
+  }
+
+  refreshAbokiste() {
+    if (!this.abokisteStatesReady) return Promise.resolve();
+    this.abokisteUpdateRequested = true;
+    if (this.abokisteUpdate) return this.abokisteUpdate;
+
+    this.abokisteUpdate = Promise.resolve().then(async () => {
+      try {
+        while (this.abokisteStatesReady && this.abokisteUpdateRequested) {
+          this.abokisteUpdateRequested = false;
+          await this.updateAbokiste();
+        }
+      } finally {
+        this.abokisteUpdate = null;
+      }
+    });
+    return this.abokisteUpdate;
+  }
+
+  async updateAbokiste() {
+    const state = await this.getStateAsync('abokiste.trackingLink');
+    if (!this.abokisteStatesReady) return;
+
+    const link = typeof state?.val === 'string' ? state.val.trim() : '';
+    // A refresh after our own clear keeps the completed delivery visible.
+    if (!link && state?.ack && state.from === 'system.adapter.' + this.namespace &&
+        this.abokisteShipment?.delivery_status === this.delivery_status.DELIVERED) return;
+
+    const url = link ? getTrackingUrl(link) : null;
+    const id = url ? 'abokiste-' + crypto.createHash('sha256').update(url.href).digest('hex') : null;
+    this.setAbokistePolling(Boolean(url));
+
+    let status = link ? 'Ungültiger Biodeliver-Link' : '';
+    let currentTracking = null;
+    if (url) {
+      try {
+        // The private link bypasses the shared client's cookies and URL logging.
+        const response = await axios.get(url.href, { timeout: 15000, maxRedirects: 0, responseType: 'text' });
+        currentTracking = parseTrackingPage(response.data);
+      } catch {
+        // Keep the last successful status for this delivery during temporary failures.
+      }
+      status = currentTracking?.status ?? 'Abruf fehlgeschlagen';
+    }
+
+    const latestLink = await this.getStateAsync('abokiste.trackingLink');
+    if (!this.abokisteStatesReady || latestLink?.val !== state?.val || latestLink?.ts !== state?.ts) return;
+
+    if (currentTracking) {
+      const statusByPhase = {
+        prepared: this.delivery_status.IN_PREPARATION,
+        outForDelivery: this.delivery_status.OUT_FOR_DELIVERY,
+        delivered: this.delivery_status.DELIVERED,
+        unknown: this.delivery_status.UNKNOWN,
+      };
+      this.abokisteShipment = {
+        id,
+        name: 'Lieferung',
+        source: 'Abokiste',
+        status,
+        delivery_status: statusByPhase[currentTracking.phase],
+        remainingStops: currentTracking.remainingStops,
+      };
+      if (currentTracking.phase === 'outForDelivery') this.abokisteShipment.inDelivery = true;
+    } else if (this.abokisteShipment && this.abokisteShipment.id === id) {
+      this.abokisteShipment = { ...this.abokisteShipment, remainingStops: null };
+    } else {
+      this.abokisteShipment = null;
+    }
+
+    await this.setStateAsync('abokiste.status', status, true);
+    await this.setStateAsync('abokiste.remainingStops', currentTracking?.remainingStops ?? null, true);
+    if (!this.abokisteStatesReady) return;
+    if (Object.keys(this.sessions).length === 0) {
+      this.setState('info.connection', Boolean(currentTracking), true);
+    }
+
+    if (currentTracking?.phase === 'delivered') {
+      // Keep a replacement entered during the previous request or state writes.
+      const currentLink = await this.getStateAsync('abokiste.trackingLink');
+      if (this.abokisteStatesReady && currentLink?.val === state?.val && currentLink?.ts === state?.ts) {
+        await this.setStateAsync('abokiste.trackingLink', '', true);
+        this.setAbokistePolling(false);
+      }
+    }
+
+    this.publishProviderStates();
+    if (this.abokisteShipment) {
+      await this.sendProviderNotifications({ [this.abokisteShipment.id]: this.abokisteShipment }, this.abokisteFirstStart);
+    }
+  }
+
+  updateProvider() {
+    // Refreshes share the aggregate lists. Coalesce overlapping requests into a follow-up refresh.
+    this.providerUpdateRequested = true;
+    if (this.providerUpdate) return this.providerUpdate;
+    this.providerUpdate = Promise.resolve().then(async () => {
+      try {
+        while (this.providerUpdateRequested) {
+          this.providerUpdateRequested = false;
+          await this.refreshProviders();
+        }
+      } finally {
+        this.providerUpdate = null;
+      }
+    });
+    return this.providerUpdate;
+  }
+
+  async refreshProviders() {
     this.log.debug('updateProvider started. Sessions: ' + JSON.stringify(Object.keys(this.sessions)));
     let dataDhl = [];
     this.mergedJson = [];
@@ -1901,15 +2053,35 @@ class Parcel extends utils.Adapter {
           });
       }
     }
+    this.providerResults = {
+      shipments: this.mergedJson,
+      byId: this.mergedJsonObject,
+      inDelivery: this.inDelivery,
+      notDelivered: this.notDelivered,
+    };
+    this.publishProviderStates();
+  }
+
+  publishProviderStates() {
+    if (!this.providerResults) return;
+    let { shipments, byId, inDelivery, notDelivered } = this.providerResults;
+    const abokiste = this.abokisteShipment;
+    if (abokiste) {
+      shipments = [...shipments, abokiste];
+      byId = { ...byId, [abokiste.id]: abokiste };
+      if (abokiste.inDelivery) inDelivery = [...inDelivery, abokiste];
+      if (abokiste.delivery_status !== this.delivery_status.DELIVERED) notDelivered = [...notDelivered, abokiste];
+    }
+
     this.log.debug('Write states');
-    this.setState('allProviderJson', JSON.stringify(this.mergedJson), true);
-    this.setState('allProviderObjects', JSON.stringify(this.mergedJsonObject), true);
-    this.setState('inDelivery', JSON.stringify(this.inDelivery), true);
-    this.setState('notDelivered', JSON.stringify(this.notDelivered), true);
-    this.setState('inDeliveryCount', this.inDelivery.length, true);
-    this.setState('notDeliveredCount', this.notDelivered.length, true);
+    this.setState('allProviderJson', JSON.stringify(shipments), true);
+    this.setState('allProviderObjects', JSON.stringify(byId), true);
+    this.setState('inDelivery', JSON.stringify(inDelivery), true);
+    this.setState('notDelivered', JSON.stringify(notDelivered), true);
+    this.setState('inDeliveryCount', inDelivery.length, true);
+    this.setState('notDeliveredCount', notDelivered.length, true);
     const inDeliveryJson = {};
-    for (const sendung of this.inDelivery) {
+    for (const sendung of inDelivery) {
       inDeliveryJson[sendung.source] = inDeliveryJson[sendung.source] ? inDeliveryJson[sendung.source] + 1 : 1;
     }
     this.setState('inDeliveryCountJson', JSON.stringify(inDeliveryJson), true);
@@ -2191,8 +2363,11 @@ class Parcel extends utils.Adapter {
       this.mergedJson = this.mergedJson.concat(sendungsArray);
     }
 
+    if (this.config.sendToActive) await this.sendProviderNotifications(this.mergedJsonObject);
+  }
+
+  async sendProviderNotifications(sendungen, firstStart = this.firstStart) {
     if (this.config.sendToActive) {
-      const sendungen = this.mergedJsonObject;
       const ids = Object.keys(sendungen);
       for (const id of ids) {
         if (
@@ -2205,7 +2380,7 @@ class Parcel extends utils.Adapter {
         }
 
         this.alreadySentMessages[id + sendungen[id].source] = sendungen[id].status;
-        if (this.config.noFirstStartSend && this.firstStart) {
+        if (this.config.noFirstStartSend && firstStart) {
           continue;
         }
         const sendInstances = this.config.sendToInstance.replace(/ /g, '').split(',');
@@ -2900,6 +3075,8 @@ class Parcel extends utils.Adapter {
    */
   async onUnload(callback) {
     try {
+      this.abokisteStatesReady = false;
+      this.setAbokistePolling(false);
       this.setState('info.connection', false, true);
       this.reLoginTimeout && clearTimeout(this.reLoginTimeout);
       this.refreshTokenTimeout && clearTimeout(this.refreshTokenTimeout);
@@ -2934,10 +3111,16 @@ class Parcel extends utils.Adapter {
    * @param {ioBroker.State | null | undefined} state
    */
   async onStateChange(id, state) {
+    if (id === this.namespace + '.abokiste.trackingLink') {
+      if (state?.ack && state.val === '' && state.from === 'system.adapter.' + this.namespace) return;
+      this.setAbokistePolling(false);
+      await this.refreshAbokiste();
+      return;
+    }
     if (state) {
       if (!state.ack) {
         if (id.split('.')[2] === 'refresh') {
-          this.updateProvider();
+          await Promise.all([this.updateProvider(), this.refreshAbokiste()]);
           return;
         }
         if (id.split('.')[2] === '17t') {
