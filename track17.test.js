@@ -5,12 +5,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
+const tough = require('tough-cookie');
 
 // Load the real adapter methods without starting an ioBroker process or loading
 // unrelated provider dependencies. All network and state I/O is supplied below.
 const source = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8');
 const context = {
-  require: (id) => id === 'crypto' ? require('node:crypto') : { Adapter: class {}, default: {} },
+  Buffer,
+  require: (id) => ['crypto', 'tough-cookie'].includes(id) ? require(id) : { Adapter: class {}, default: {} },
   module: { exports: {} },
 };
 vm.runInNewContext(source + '\nmodule.exports = Parcel.prototype;', context);
@@ -44,6 +46,70 @@ function fixture(handler) {
   });
   return { adapter, states, calls };
 }
+
+describe('17TRACK user account', () => {
+  it('uses the password endpoint and passes its new session to the shipment list', async () => {
+    const { adapter, states } = fixture();
+    const buyerUrl = 'https://buyer.17track.net/orderapi/call';
+    const password = 'Test"Pass\\word';
+    const calls = [];
+    adapter.config.t17username = ' account@gmail.com ';
+    adapter.config.t17password = password;
+    adapter.sessions = {};
+    adapter.cookieJar = new tough.CookieJar();
+    adapter.track17UserAgent = {};
+    adapter.setObjectNotExistsAsync = async () => {};
+    adapter.requestClient = async (options) => {
+      calls.push(options.url);
+      assert.equal(options.httpsAgent, adapter.track17UserAgent);
+      assert.equal(options.maxRedirects, 0);
+      if (options.url === buyerUrl) {
+        assert.equal(await adapter.cookieJar.getCookieString(buyerUrl), 'session=new-session');
+        assert.equal(options.headers['content-type'], 'application/json');
+        assert.deepEqual(JSON.parse(options.data), {
+          version: '1.0',
+          timeZoneOffset: new Date().getTimezoneOffset(),
+          method: 'GetTrackInfoList',
+          param: { ob: '1', Page: 1, IsArchived: false },
+        });
+        return { data: { Code: 0, Json: [
+          { FTrackNo: 'TRACK1', FRemark: 'First package', FLastEvent: '{"z":"In transit"}' },
+          { FTrackNo: 'TRACK2', FRemark: 'Second package' },
+        ] } };
+      }
+      assert.equal(options.url, 'https://user.17track.net/user-api/v1/sign-in-by-password');
+      assert.equal(options.data.account, 'account@gmail.com');
+      assert.equal(options.data.source, 0);
+      assert.equal(Buffer.from(options.data.password, 'base64').length, 256);
+      assert.notEqual(options.data.password, password);
+      return {
+        data: { code: 0, data: { gid: 'account-id' } },
+        headers: { 'set-cookie': ['session=new-session; Secure; HttpOnly; Path=/'] },
+      };
+    };
+    await adapter.login17T();
+    await adapter.updateProvider();
+    assert.equal(calls.length, 2);
+    assert.equal(states['info.connection'], true);
+    assert.deepEqual(JSON.parse(states['17tuser.trackinginfo.json']).map((row) => row.FTrackNo), ['TRACK1', 'TRACK2']);
+    assert.deepEqual(Object.keys(JSON.parse(states.allProviderObjects)), ['TRACK1', 'TRACK2']);
+    assert.equal(JSON.parse(states.allProviderObjects).TRACK1.status, 'In transit');
+  });
+
+  it('reports the login result code without activating a failed account or logging the response', async () => {
+    const { adapter, states } = fixture();
+    const errors = [];
+    adapter.config.t17username = 'account@gmail.com';
+    adapter.config.t17password = 'test-password';
+    adapter.cookieJar = new tough.CookieJar();
+    adapter.log.error = (message) => errors.push(message);
+    adapter.requestClient = async () => ({ data: { code: -2, hint: 'test-password' } });
+    await adapter.login17T();
+    assert.deepEqual(errors, ['17TRACK user login failed (-2)']);
+    assert.equal(adapter.sessions['17tuser'], undefined);
+    assert.equal(states['info.connection'], undefined);
+  });
+});
 
 describe('17TRACK API shipments', () => {
   it('recovers the complete paginated list and publishes every batch and shipment key', async () => {

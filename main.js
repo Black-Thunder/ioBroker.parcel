@@ -26,6 +26,18 @@ const { classifyGlsDeliveryStatus } = require('./lib/glsStatus');
 const { getTrackingUrl, parseTrackingPage } = require('./lib/abokiste');
 const { createHtmlDom } = require('./lib/htmlDom');
 
+const track17UserLoginUrl = 'https://user.17track.net/user-api/v1/sign-in-by-password';
+const track17UserBuyerUrl = 'https://buyer.17track.net/orderapi/call';
+// Public key used by the 17TRACK password endpoint.
+const track17UserPublicKey = `-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0Y5iQN3VNofXPtZXYZe9
+75ojD+Gb+yPBrlrKj2t4XvYHE+pYmFzGPTvDmB3t1OfHujdgBVc3VJBSFsHezm4kz
+4iqIChHLKeFvuux+i/Uq+zo1QdC72qteUMHF925qPLe3xU/QJj6BFR9mA4VrUwXt8
+eWI58ozizBH31PclxiPNT+yYYXRUV3QJvbZ+FJGL3gYUu1k44WILQzDZfBJMRf+My
+LHZew6+XtYB8E2+PXc/R7TtLPcMDsPvARrAJMhu5b+yfwJM1zOFChAz3U1w0Zkj1y
+VJQaa/aktmfd0KyFkU2M0xNpPIIcQkywUGCMZEmJkEIyyV/I+H/NvQ+qqU5llwIDAQAB
+-----END PUBLIC KEY-----`;
+
 class Parcel extends utils.Adapter {
   /**
    * @param {Partial<utils.AdapterOptions>} [options={}]
@@ -83,6 +95,7 @@ class Parcel extends utils.Adapter {
 
       httpsAgent: new HttpsCookieAgent({ cookies: { jar: this.cookieJar }, rejectUnauthorized: false }),
     });
+    this.track17UserAgent = new HttpsCookieAgent({ cookies: { jar: this.cookieJar }, rejectUnauthorized: true });
     // Reichere jeden axios-Fehler mit Method/URL/Status an, sonst kommen im Log
     // nur nichtssagende "Error: read ECONNRESET"-Zeilen an.
     this.requestClient.interceptors.response.use(
@@ -1565,67 +1578,72 @@ class Parcel extends utils.Adapter {
     return result;
   }
   async login17T(silent) {
-    await this.requestClient({
-      method: 'post',
-      url: 'https://user.17track.net/userapi/call',
-      headers: {
-        accept: '*/*',
-        'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'x-requested-with': 'XMLHttpRequest',
-        'accept-language': 'de,en;q=0.9',
-      },
-      data:
-        '{"version":"1.0","method":"Signin","param":{"Email":"' +
-        this.config.t17username +
-        '","Password":"' +
-        this.config.t17password +
-        '","CaptchaCode":""},"sourcetype":0,"timeZoneOffset":-60}',
-    })
-      .then(async (res) => {
-        this.log.debug(JSON.stringify(res.data));
-        if (res.data && res.data.Message) {
-          this.log.error('Login to 17TUser failed. Login via Google is not working');
-          this.log.error('T17User: ' + res.data.Message);
-          return;
-        }
-        !silent && this.log.info('Login to T17 User successful');
-        this.sessions['17tuser'] = true;
-        await this.setObjectNotExistsAsync('17tuser', {
-          type: 'device',
-          common: {
-            name: '17Track User Tracking',
-          },
-          native: {},
-        });
-        await this.setObjectNotExistsAsync('17tuser.trackinginfo.json', {
-          type: 'state',
-          common: {
-            name: 'Json Sendungen',
-            write: false,
-            read: true,
-            type: 'string',
-            role: 'json',
-          },
-          native: {},
-        });
-        await this.setObjectNotExistsAsync('17tuser.register', {
-          type: 'state',
-          common: {
-            name: 'Register Tracking ID',
-            write: true,
-            read: true,
-            type: 'mixed',
-            role: 'state',
-          },
-          native: {},
-        });
-        this.setState('info.connection', true, true);
-        this.setState('auth.cookie', JSON.stringify(this.cookieJar.toJSON()), true);
-        return;
-      })
-      .catch(async (error) => {
-        this.logAxiosError('17Track/login', error);
+    const cookieJar = this.cookieJar;
+    if (!cookieJar) return;
+    try {
+      const password = crypto.publicEncrypt(
+        { key: track17UserPublicKey, padding: crypto.constants.RSA_PKCS1_PADDING },
+        Buffer.from(this.config.t17password, 'utf8'),
+      ).toString('base64');
+      const res = await this.requestClient({
+        method: 'post',
+        url: track17UserLoginUrl,
+        httpsAgent: this.track17UserAgent,
+        maxRedirects: 0,
+        timeout: 15000,
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        data: { source: 0, account: this.config.t17username.trim(), password },
       });
+      if (res.data?.code !== 0 || !res.data?.data?.gid) {
+        const code = Number.isInteger(res.data?.code) ? res.data.code : 'unexpected response';
+        this.log.error('17TRACK user login failed (' + code + ')');
+        return;
+      }
+      // The login host can issue host-only cookies that the buyer host also needs.
+      // Copy only fresh host-only cookies from this response to the buyer host.
+      for (const header of res.headers?.['set-cookie'] || []) {
+        const cookie = tough.Cookie.parse(header);
+        if (!cookie || cookie.domain) continue;
+        cookie.path = '/';
+        await cookieJar.setCookie(cookie, track17UserBuyerUrl);
+      }
+      await this.setObjectNotExistsAsync('17tuser', {
+        type: 'device',
+        common: {
+          name: '17Track User Tracking',
+        },
+        native: {},
+      });
+      await this.setObjectNotExistsAsync('17tuser.trackinginfo.json', {
+        type: 'state',
+        common: {
+          name: 'Json Sendungen',
+          write: false,
+          read: true,
+          type: 'string',
+          role: 'json',
+        },
+        native: {},
+      });
+      await this.setObjectNotExistsAsync('17tuser.register', {
+        type: 'state',
+        common: {
+          name: 'Register Tracking ID',
+          write: true,
+          read: true,
+          type: 'mixed',
+          role: 'state',
+        },
+        native: {},
+      });
+      this.setState('auth.cookie', JSON.stringify(cookieJar.toJSON()), true);
+      this.sessions['17tuser'] = true;
+      this.setState('info.connection', true, true);
+      !silent && this.log.info('Login to T17 User successful');
+    } catch (error) {
+      const reason = error.response?.status || error.code || 'request failed';
+      this.log.error('17TRACK user login failed (' + reason + ')');
+    }
   }
   async createAbokisteStates() {
     await this.setObjectNotExistsAsync('abokiste', {
@@ -1859,9 +1877,14 @@ class Parcel extends utils.Adapter {
         {
           method: 'post',
           path: '17tuser.trackinginfo',
-          url: 'https://buyer.17track.net/orderapi/call',
-          data: '{"version":"1.0","timeZoneOffset":-60,"method":"GetTrackInfoList","param":{"ob":"1","Page":1,"IsArchived":false}}',
-          header: { 'content-type': 'application/x-www-form-urlencoded' },
+          url: track17UserBuyerUrl,
+          data: JSON.stringify({
+            version: '1.0',
+            timeZoneOffset: new Date().getTimezoneOffset(),
+            method: 'GetTrackInfoList',
+            param: { ob: '1', Page: 1, IsArchived: false },
+          }),
+          header: { 'content-type': 'application/json' },
         },
       ],
       amz: [],
@@ -1940,7 +1963,9 @@ class Parcel extends utils.Adapter {
               url: element.url,
               headers: element.header,
               data: element.data,
-              timeout: element.url && element.url.includes('dhl.de') ? 15000 : undefined,
+              ...(id === '17tuser'
+                ? { httpsAgent: this.track17UserAgent, maxRedirects: 0, timeout: 15000 }
+                : { timeout: element.url && element.url.includes('dhl.de') ? 15000 : undefined }),
             });
         if (!element.custom) {
           this.log.debug(element.url);
@@ -1951,7 +1976,7 @@ class Parcel extends utils.Adapter {
         }
         await requestFn()
           .then(async (res) => {
-            this.log.debug(JSON.stringify(res.data));
+            if (id !== '17tuser') this.log.debug(JSON.stringify(res.data));
             if (!res.data) {
               return;
             }
@@ -1960,6 +1985,14 @@ class Parcel extends utils.Adapter {
               data = res.data.data;
             }
             if (id === '17tuser') {
+              if (!Array.isArray(res.data.Json) || (res.data.Code != null && res.data.Code !== 0)) {
+                const message = typeof res.data.Message === 'string'
+                  ? ': ' + res.data.Message.replace(/[\r\n]/g, ' ').slice(0, 160)
+                  : '';
+                this.log.warn('17TRACK user shipment list unavailable (code ' + (res.data.Code ?? 'unknown') + ')' + message);
+                if (res.data.Code === -6) await this.login17T(true);
+                return;
+              }
               data = res.data.Json;
             }
             if (id === 'gls') {
@@ -2344,7 +2377,7 @@ class Parcel extends utils.Adapter {
             status: sendung.FLastEvent ? sendung.FLastEvent.z : '',
             source: '17tuser',
           };
-          if (!this.mergedJsonObject[sendung.id]) {
+          if (!this.mergedJsonObject[sendungsObject.id]) {
             sendungsObject.delivery_status = this.deliveryStatusCheck(sendung, id, sendungsObject);
             if (sendungsObject.delivery_status === this.delivery_status.OUT_FOR_DELIVERY) {
               sendungsObject.inDelivery = true;
@@ -2353,7 +2386,7 @@ class Parcel extends utils.Adapter {
             if (sendungsObject.delivery_status !== this.delivery_status.DELIVERED) {
               this.notDelivered.push(sendungsObject);
             }
-            this.mergedJsonObject[sendung.id] = sendungsObject;
+            this.mergedJsonObject[sendungsObject.id] = sendungsObject;
           }
           return sendungsObject;
         } catch (error) {
@@ -3169,7 +3202,10 @@ class Parcel extends utils.Adapter {
         if (id.split('.')[2] === '17tuser') {
           await this.requestClient({
             method: 'post',
-            url: 'https://buyer.17track.net/orderapi/call',
+            url: track17UserBuyerUrl,
+            httpsAgent: this.track17UserAgent,
+            maxRedirects: 0,
+            timeout: 15000,
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             data: JSON.stringify({
               version: '1.0',
