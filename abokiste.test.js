@@ -57,6 +57,21 @@ describe('Abokiste tracking', () => {
     assert.equal(parseTrackingPage('<h1>Internal Server Error</h1>'), null);
   });
 
+  it('logs stylesheet parsing failures at debug without losing the tracking status', () => {
+    const messages = [];
+    const log = {
+      debug: (message) => messages.push(['debug', message]),
+      warn: (message) => messages.push(['warn', message]),
+      error: (message) => messages.push(['error', message]),
+    };
+    const html = '<style>div { invalid; color: red; }</style>' + inDelivery;
+
+    assert.deepEqual(parseTrackingPage(html, log), {
+      status: 'In Zustellung', phase: 'outForDelivery', remainingStops: 0,
+    });
+    assert.deepEqual(messages, [['debug', 'Abokiste: Could not parse CSS stylesheet']]);
+  });
+
   it('polls every five minutes independently, clears delivered links and protects replacements', async () => {
     const states = { 'abokiste.trackingLink': link };
     const requests = [];

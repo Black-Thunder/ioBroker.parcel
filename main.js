@@ -15,7 +15,6 @@ const Json2iob = require('json2iob');
 const getPwd = require('./lib/rsaKey');
 const tough = require('tough-cookie');
 const { HttpsCookieAgent } = require('http-cookie-agent/http');
-const { JSDOM } = require('jsdom');
 const fs = require('fs');
 const { sep } = require('path');
 const { tmpdir } = require('os');
@@ -25,6 +24,7 @@ const { loginDhlNew: dhlLoginNew } = require('./lib/dhlLogin');
 const { loginDPD: dpdLoginSoap, fetchDPDParcels: dpdFetchParcels } = require('./lib/dpdLogin');
 const { classifyGlsDeliveryStatus } = require('./lib/glsStatus');
 const { getTrackingUrl, parseTrackingPage } = require('./lib/abokiste');
+const { createHtmlDom } = require('./lib/htmlDom');
 
 class Parcel extends utils.Adapter {
   /**
@@ -1699,7 +1699,7 @@ class Parcel extends utils.Adapter {
       try {
         // The private link bypasses the shared client's cookies and URL logging.
         const response = await axios.get(url.href, { timeout: 15000, maxRedirects: 0, responseType: 'text' });
-        currentTracking = parseTrackingPage(response.data);
+        currentTracking = parseTrackingPage(response.data, this.log);
       } catch {
         // Keep the last successful status for this delivery during temporary failures.
       }
@@ -2706,7 +2706,7 @@ class Parcel extends utils.Adapter {
       })
         .then(async (res) => {
           // this.log.debug(JSON.stringify(res.data));
-          const dom = new JSDOM(res.data);
+          const dom = createHtmlDom(res.data, 'Amazon/packages', this.log);
           const document = dom.window.document;
           const statusHandle =
             document.querySelector('.pt-status-main-status') ||
@@ -2874,7 +2874,7 @@ class Parcel extends utils.Adapter {
     })
       .then(async (res) => {
         // this.log.debug(JSON.stringify(res.data));
-        const dom = new JSDOM(res.data);
+        const dom = createHtmlDom(res.data, 'Amazon/orders', this.log);
 
         if (res.data.includes('auth-workflow')) {
           this.log.debug('Amazon Login required');
