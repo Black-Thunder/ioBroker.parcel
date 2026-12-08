@@ -57,7 +57,31 @@ The sent flag survives adapter restarts and resets once the quota returns to at 
 
 Enable in instance settings and enter e.g. `telegram.0`
 
-### Hermes live tracking
+### Shipment state paths
+
+Parcel states use `parcel.0.<provider>.shipments.<shipmentKey>`. The provider is one of
+`amazon`, `dhl`, `dpd`, `gls`, `hermes`, `ups`, `17t`, or `17tuser`. The shipment key
+is derived from the tracking number and is independent of the order of the shipment list.
+Providers can supply an internal identifier for shipments without a tracking number.
+Amazon uses a package or shipment identifier when available and replaces that path if a
+tracking number appears later. Identifiers containing special characters are encoded in paths.
+
+Update scripts and VIS bindings that use the old numbered shipment paths. After a successful
+list refresh, the adapter removes those paths and deletes shipments that are absent from the
+new list. The legacy JSON states, including `17t.trackinginfo.json` and
+`17tuser.trackinginfo.json`, retain their existing formats. DHL letter advices and the
+manually tracked Abokiste delivery keep their own state paths because they have no parcel
+tracking number.
+
+### Hermes shipments and live tracking
+
+The state path for a Hermes shipment is `parcel.0.hermes.shipments.<barcode>`, with
+regular fields such as `status.parcelStatus` and `forecast.deliveryTimeFrom` directly
+under that shipment. The barcode keeps the path stable when Hermes changes its list order.
+The adapter removes the old `hermes.sendungenXX` and `hermes.liveTracking` branches on
+startup. Update scripts and VIS bindings to use the barcode paths.
+`parcel.0.hermes.json` still contains the original shipment list, including records
+without a usable barcode.
 
 Sign in with your Hermes app account, enable **Hermes live tracking** in the instance settings,
 and enter the five-digit German recipient postal code, including any leading zero.
@@ -69,8 +93,7 @@ The live polling interval is separate from the shipment list interval and defaul
 checks the availability flags every five live polling intervals. It checks them again
 on the next eligible poll if live data disappears.
 
-The adapter publishes read-only states under `parcel.0.hermes.liveTracking.<barcode>`.
-The barcode keeps these paths stable when Hermes changes the order of its shipment list.
+The adapter adds read-only live tracking states to the same barcode channel.
 
 | State | Value |
 | --- | --- |
@@ -85,10 +108,11 @@ The barcode keeps these paths stable when Hermes changes the order of its shipme
 | `livetracking.lastUpdate` | Time of the last usable live response in Unix milliseconds, or `null` |
 | `livetracking.stale` | A request failed or polling was rate limited, so the latest live data could not be verified |
 
-`parcel.0.hermes.liveTracking.json` contains the same values keyed by barcode.
+`parcel.0.hermes.liveTrackingJson` contains the same live values keyed by barcode.
 The adapter clears stops and coordinates when live data becomes unavailable. It removes the
-live states when the shipment leaves the list of deliveries in progress. On restart it clears
-persisted live states and rebuilds them from current responses.
+live states when the shipment leaves the list of deliveries in progress and retains the
+regular states for as long as Hermes still lists the shipment. On restart it clears persisted
+live states and rebuilds them from current responses.
 
 Hermes offers live tracking for selected shipments through its undocumented website API.
 Availability, response formats and rate limits can change. If address verification fails,

@@ -12,7 +12,7 @@ const tough = require('tough-cookie');
 const source = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8');
 const context = {
   Buffer,
-  require: (id) => ['crypto', 'tough-cookie'].includes(id) ? require(id) : { Adapter: class {}, default: {} },
+  require: (id) => ['crypto', 'tough-cookie', './lib/shipmentObjects'].includes(id) ? require(id) : { Adapter: class {}, default: {} },
   module: { exports: {} },
 };
 vm.runInNewContext(source + '\nmodule.exports = Parcel.prototype;', context);
@@ -24,6 +24,7 @@ function fixture(handler) {
   const states = { '17t.trackList': JSON.stringify(['LAST']) };
   const calls = [];
   const adapter = Object.assign(Object.create(prototype), {
+    namespace: 'parcel.0',
     config: { '17trackKey': 'test-key' },
     sessions: { '17track': 'test-key' },
     log: { debug() {}, info() {}, warn() {}, error() {} },
@@ -40,7 +41,8 @@ function fixture(handler) {
     setState: (id, value) => { states[id] = value; },
     ignoredPath: [],
     json2iob: { parse() {} },
-    cleanupProvider: async () => {},
+    getObjectViewAsync: async () => ({ rows: [] }),
+    setObjectNotExistsAsync: async () => {},
     delivery_status: { OUT_FOR_DELIVERY: 40, DELIVERED: 1 },
     deliveryStatusCheck: () => 30,
   });
