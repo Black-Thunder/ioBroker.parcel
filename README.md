@@ -57,6 +57,43 @@ The sent flag survives adapter restarts and resets once the quota returns to at 
 
 Enable in instance settings and enter e.g. `telegram.0`
 
+### Hermes live tracking
+
+Sign in with your Hermes app account, enable **Hermes live tracking** in the instance settings,
+and enter the five-digit German recipient postal code, including any leading zero.
+Live tracking defaults to off and supports one postal code per instance.
+
+The adapter checks live tracking for shipments that Hermes marks as out for delivery.
+The live polling interval is separate from the shipment list interval and defaults to
+60 seconds, with a minimum of 30 seconds. Once live data is available, the adapter
+checks the availability flags every five live polling intervals. It checks them again
+on the next eligible poll if live data disappears.
+
+The adapter publishes read-only states under `parcel.0.hermes.liveTracking.<barcode>`.
+The barcode keeps these paths stable when Hermes changes the order of its shipment list.
+
+| State | Value |
+| --- | --- |
+| `livetrackingOptions.livetrackingAvailableLater` | Hermes has announced live tracking |
+| `livetrackingOptions.livetrackingAvailableNow` | Hermes currently advertises live tracking |
+| `livetrackingOptions.livetrackingCurrentlyUnavailable` | Hermes reports temporary unavailability |
+| `livetrackingOptions.livetrackingLaterDate` | Date supplied by Hermes, or `null` |
+| `livetracking.available` | The adapter has received usable live data |
+| `livetracking.stopsRemaining` | Remaining stops, including `0`, or `null` |
+| `livetracking.currentLocation.lat` and `.lng` | Vehicle coordinates or `null` |
+| `livetracking.destination.lat` and `.lng` | Destination coordinates or `null` |
+| `livetracking.lastUpdate` | Time of the last usable live response in Unix milliseconds, or `null` |
+| `livetracking.stale` | A request failed or polling was rate limited, so the latest live data could not be verified |
+
+`parcel.0.hermes.liveTracking.json` contains the same values keyed by barcode.
+The adapter clears stops and coordinates when live data becomes unavailable. It removes the
+live states when the shipment leaves the list of deliveries in progress. On restart it clears
+persisted live states and rebuilds them from current responses.
+
+Hermes offers live tracking for selected shipments through its undocumented website API.
+Availability, response formats and rate limits can change. If address verification fails,
+check the configured recipient postal code. Restart the instance after correcting it.
+
 ### Abokiste (Biodeliver)
 
 Paste the full `https://sendungsverfolgung.biodeliver.de/?s=…` link into

@@ -239,6 +239,22 @@
         </div>
       </div>
       <div class="row">
+        <div class="col">
+          <input type="checkbox" class="value" id="hermesLiveTrackingActive" />
+          <label for="hermesLiveTrackingActive" class="translate">Enable Hermes live tracking</label>
+        </div>
+      </div>
+      <div class="row">
+        <div class="col s6 input-field">
+          <input type="text" inputmode="numeric" maxlength="5" pattern="[0-9]{5}" class="value" id="hermesLiveTrackingZipCode" />
+          <label for="hermesLiveTrackingZipCode" class="translate">Recipient postal code</label>
+        </div>
+        <div class="col s6 input-field">
+          <input type="number" min="30" step="1" class="value" id="hermesLiveTrackingInterval" />
+          <label for="hermesLiveTrackingInterval" class="translate">Live tracking interval (seconds)</label>
+        </div>
+      </div>
+      <div class="row">
         <div class="col"><h5>UPS</h5></div>
         <div class="col">
           <input type="checkbox" class="value" id="upsActive" />
