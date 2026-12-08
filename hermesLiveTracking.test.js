@@ -3,11 +3,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const axios = require('axios').default;
+const Json2iob = require('json2iob');
 const sinon = require('sinon');
 const { afterEach, describe, it } = require('mocha');
 const { HermesLiveTracking, selectCandidates } = require('./lib/hermesLiveTracking');
 
-const ROOT = 'hermes.liveTracking';
+const ROOT = 'hermes.shipments';
+const LIVE_JSON = 'hermes.liveTrackingJson';
 const FIRST = 'H000000000000001';
 const SECOND = 'H000000000000002';
 const THIRD = 'H000000000000003';
@@ -40,9 +42,16 @@ function fixture(config = {}, { mockClient = true } = {}) {
   const objects = new Map();
   const warnings = [];
   const adapter = {
+    namespace: 'parcel.0',
     config: { hermesLiveTrackingActive: true, hermesLiveTrackingZipCode: '01234', ...config },
-    log: { warn: (warning) => warnings.push(warning) },
+    log: { warn: (warning) => warnings.push(warning), debug() {}, error(error) { throw error; } },
     getObjectAsync: async (id) => objects.get(id),
+    getObjectViewAsync: async (_design, type, { startkey, endkey }) => ({
+      rows: [...objects.entries()].filter(([, object]) => object.type === type)
+        .map(([path]) => ({ id: 'parcel.0.' + path }))
+        .filter(({ id }) => id >= startkey && id <= endkey),
+    }),
+    extendObjectAsync: async (id, object) => { objects.set(id, object); },
     setObjectNotExistsAsync: async (id, object) => { if (!objects.has(id)) objects.set(id, object); },
     setStateAsync: async (id, value, ack) => {
       assert.equal(ack, true);
@@ -56,9 +65,10 @@ function fixture(config = {}, { mockClient = true } = {}) {
       }
     },
   };
+  Object.assign(adapter, { json2iob: new Json2iob(adapter) });
   const get = sinon.stub();
   const tracker = new HermesLiveTracking(adapter, mockClient ? { client: { get } } : {});
-  const json = () => JSON.parse(states.get(ROOT + '.json'));
+  const json = () => JSON.parse(states.get(LIVE_JSON));
   const value = (barcode, field) => states.get(`${ROOT}.${barcode}.livetracking.${field}`);
   return { timer, adapter, get, tracker, json, value, warnings, states, objects };
 }
@@ -80,17 +90,35 @@ describe('Hermes live tracking', () => {
     ])], [FIRST]);
   });
 
-  it('clears persisted data when disabled and makes no live requests', async () => {
+  it('migrates the old branches and clears persisted live data while tracking is disabled', async () => {
     context = fixture({ hermesLiveTrackingActive: false });
     const { tracker, timer, objects, states, get } = context;
-    objects.set(ROOT, {});
-    states.set(ROOT + '.json', 'previous session');
+    const regular = `${ROOT}.${FIRST}.status.parcelStatus`;
+    const live = `${ROOT}.${FIRST}.livetracking`;
+    for (const channel of ['hermes.sendungen01', 'hermes.sendungen103', 'hermes.liveTracking', ROOT, `${ROOT}.${FIRST}`, live]) {
+      objects.set(channel, { type: 'channel' });
+    }
+    objects.set(LIVE_JSON, { type: 'state' });
+    states.set(LIVE_JSON, 'previous session');
+    states.set(live + '.stopsRemaining', 2);
+    states.set('hermes.sendungen01.id', 'obsolete');
+    states.set('gls.sendungen01.id', 'unrelated');
+    states.set('hermes.json', 'regular list');
+    states.set(regular, 'AVISE');
     await tracker.initialize();
-    tracker.setShipments([shipment(FIRST)]);
+    await tracker.syncShipments([shipment(FIRST, 'UNTERWEGS'), shipment(SECOND, 'AVISE'), shipment('../badpath')]);
     await timer.tickAsync(MINUTE);
     assert.equal(get.callCount, 0);
-    assert.equal(states.size, 0);
-    assert.equal(objects.size, 0);
+    assert.equal(states.has(LIVE_JSON), false);
+    assert.equal(states.has(live + '.stopsRemaining'), false);
+    assert.equal(states.has('hermes.sendungen01.id'), false);
+    assert.equal(objects.has('hermes.sendungen103'), false);
+    assert.equal(objects.has('hermes.liveTracking'), false);
+    assert.equal(states.get('hermes.json'), 'regular list');
+    assert.equal(states.get('gls.sendungen01.id'), 'unrelated');
+    assert.equal(states.get(regular), 'UNTERWEGS');
+    assert.equal(states.get(`${ROOT}.${SECOND}.status.parcelStatus`), 'AVISE');
+    assert.equal([...objects.keys()].some((key) => key.includes('badpath')), false);
     assert.equal(timer.countTimers(), 0);
   });
 
@@ -208,29 +236,37 @@ describe('Hermes live tracking', () => {
 
   it('keeps shipments aligned by barcode through reordering, additions, delivery and removal', async () => {
     context = fixture();
-    const { tracker, timer, get, value, json } = context;
+    const { tracker, timer, get, value, json, states, objects } = context;
     for (const [barcode, stops] of Object.entries({ [FIRST]: 1, [SECOND]: 2, [THIRD]: 3 })) {
       get.withArgs('/shipments/search/' + barcode).resolves(search(barcode));
       get.withArgs('/address/' + barcode).resolves(address(stops));
     }
     await tracker.initialize();
-    tracker.setShipments([shipment(FIRST), shipment(SECOND)]);
+    await tracker.syncShipments([{ ...shipment(FIRST), forecast: { deliveryTimeFrom: '11:00' } }, shipment(SECOND)]);
     await timer.tickAsync(0);
-    tracker.setShipments([shipment(SECOND), shipment(FIRST)]);
+    await tracker.syncShipments([shipment(SECOND), {
+      ...shipment(FIRST),
+      forecast: { deliveryTimeFrom: '12:00' },
+      livetracking: { stopsRemaining: 99 },
+    }]);
     await timer.tickAsync(0);
     assert.equal(get.callCount, 4);
     assert.equal(value(FIRST, 'stopsRemaining'), 1);
+    assert.equal(states.get(`${ROOT}.${FIRST}.forecast.deliveryTimeFrom`), '12:00');
     assert.equal(value(SECOND, 'stopsRemaining'), 2);
-    tracker.setShipments([shipment(SECOND), shipment(THIRD), shipment(FIRST, 'ZUGESTELLT')]);
+    await tracker.syncShipments([shipment(SECOND), shipment(THIRD), shipment(FIRST, 'ZUGESTELLT')]);
     await timer.tickAsync(0);
     assert.equal(get.callCount, 6);
     assert.equal(value(FIRST, 'stopsRemaining'), undefined);
+    assert.equal(states.get(`${ROOT}.${FIRST}.status.parcelStatus`), 'ZUGESTELLT');
+    assert.equal(objects.has(`${ROOT}.${FIRST}`), true);
     assert.equal(value(THIRD, 'stopsRemaining'), 3);
     assert.deepEqual(Object.keys(json()).sort(), [SECOND, THIRD]);
-    tracker.setShipments([]);
+    await tracker.syncShipments([]);
     await timer.tickAsync(5 * MINUTE);
     assert.equal(get.callCount, 6);
     assert.deepEqual(json(), {});
+    assert.equal([...objects.keys()].some((key) => key.startsWith(ROOT + '.')), false);
     assert.equal(timer.countTimers(), 0);
   });
 
@@ -354,15 +390,15 @@ describe('Hermes live tracking', () => {
 
   it('serializes polls, aborts removed shipments, and cancels in-flight requests on stop', async () => {
     context = fixture();
-    const { tracker, timer, get, value, states } = context;
+    const { tracker, timer, get, value, objects, states } = context;
     const firstRequest = sinon.promise();
     const secondRequest = sinon.promise();
     get.withArgs('/shipments/search/' + FIRST).returns(firstRequest);
     get.withArgs('/shipments/search/' + SECOND).returns(secondRequest);
     await tracker.initialize();
-    tracker.setShipments([shipment(FIRST)]);
+    await tracker.syncShipments([shipment(FIRST)]);
     await timer.tickAsync(0);
-    tracker.setShipments([shipment(SECOND)]);
+    await tracker.syncShipments([shipment(SECOND)]);
     await tracker.run();
     await timer.tickAsync(MINUTE);
     assert.equal(get.callCount, 1);
@@ -371,11 +407,13 @@ describe('Hermes live tracking', () => {
     await timer.tickAsync(0);
     assert.equal(get.callCount, 2);
     assert.equal(value(FIRST, 'stopsRemaining'), undefined);
+    assert.equal(objects.has(`${ROOT}.${FIRST}`), false);
     tracker.stop();
     assert.equal(get.lastCall.args[1].signal.aborted, true);
     secondRequest.resolve(search(SECOND));
     await timer.tickAsync(MINUTE);
-    assert.equal(states.size, 0);
+    assert.equal(states.has(LIVE_JSON), false);
+    assert.equal(value(SECOND, 'stopsRemaining'), undefined);
     assert.equal(timer.countTimers(), 0);
   });
 });
@@ -389,7 +427,7 @@ describe('Hermes live tracking and the regular adapter refresh', () => {
     };
     vm.runInNewContext(source + '\nmodule.exports = Parcel.prototype;', sandbox);
     const adapter = Object.create(sandbox.module.exports);
-    const setShipments = sinon.spy();
+    const syncShipments = sinon.stub().resolves();
     const requestClient = sinon.stub();
     requestClient.onCall(0).resolves({ data: JSON.stringify([{ ...shipment(FIRST), externalId: 'app-id' }]) });
     requestClient.onCall(1).resolves({ data: { incomplete: true } });
@@ -399,7 +437,7 @@ describe('Hermes live tracking and the regular adapter refresh', () => {
       sessions: { hermes: {} },
       ignoredPath: [],
       requestClient,
-      hermesLiveTracking: { setShipments },
+      hermesLiveTracking: { syncShipments },
       log: { debug() {}, info() {}, warn() {} },
       json2iob: { parse() {} },
       cleanupProvider: sinon.stub().resolves(),
@@ -408,11 +446,11 @@ describe('Hermes live tracking and the regular adapter refresh', () => {
       setState: sinon.spy(),
     });
     for (let count = 0; count < 4; count++) await adapter.refreshProviders();
-    assert.equal(setShipments.callCount, 2);
-    assert.equal(setShipments.firstCall.args[0][0].barcode, FIRST);
-    assert.equal(setShipments.firstCall.args[0][0].id, 'app-id');
-    assert.equal(setShipments.lastCall.args[0].length, 0);
-    assert.equal(adapter.cleanupProvider.callCount, 2);
+    assert.equal(syncShipments.callCount, 2);
+    assert.equal(syncShipments.firstCall.args[0][0].barcode, FIRST);
+    assert.equal(syncShipments.firstCall.args[0][0].id, 'app-id');
+    assert.equal(syncShipments.lastCall.args[0].length, 0);
+    assert.equal(adapter.cleanupProvider.callCount, 0);
     assert.equal(adapter.setState.callCount, 2);
     assert.equal(adapter.setState.lastCall.args[0], 'hermes.json');
     assert.equal(adapter.setState.lastCall.args[1], '{"sendungen":[]}');

@@ -25,6 +25,7 @@ const { loginDPD: dpdLoginSoap, fetchDPDParcels: dpdFetchParcels } = require('./
 const { classifyGlsDeliveryStatus } = require('./lib/glsStatus');
 const { getTrackingUrl, parseTrackingPage } = require('./lib/abokiste');
 const { HermesLiveTracking } = require('./lib/hermesLiveTracking');
+const { amazonShipmentKey, syncShipmentObjects } = require('./lib/shipmentObjects');
 const { createHtmlDom } = require('./lib/htmlDom');
 
 const track17UserLoginUrl = 'https://user.17track.net/user-api/v1/sign-in-by-password';
@@ -85,7 +86,7 @@ class Parcel extends utils.Adapter {
     try {
       await this.hermesLiveTracking.initialize();
     } catch {
-      this.log.warn('Hermes live tracking could not initialize its ioBroker objects.');
+      this.log.warn('Hermes could not initialize its ioBroker objects.');
     }
     if (this.config.interval < 0.5) {
       this.log.info('Set interval to minimum 0.5');
@@ -1830,12 +1831,12 @@ class Parcel extends utils.Adapter {
 
         .then(async (res) => {
           this.log.debug(JSON.stringify(res.data));
-          if (res.data && res.data.sendungen) {
+          if (Array.isArray(res.data?.sendungen) && res.data.sendungen.every((shipment) => shipment?.sendungsinfo)) {
             return res.data.sendungen
               .filter((sendung) => sendung.sendungsinfo.sendungsliste !== 'ARCHIVIERT')
               .map((sendung) => sendung.id);
           }
-          return [];
+          return null;
         })
         .catch((error) => {
           if (error.code === 'ECONNRESET' || error.code === 'ETIMEDOUT') {
@@ -1845,7 +1846,7 @@ class Parcel extends utils.Adapter {
             this.logAxiosError('DHL/fetch', error);
             error.response && this.log.error(JSON.stringify(error.response.data));
           }
-          return [];
+          return null;
         });
     }
     if (this.sessions['amz']) {
@@ -1897,8 +1898,7 @@ class Parcel extends utils.Adapter {
       amz: [],
       // DPD läuft über SOAP (getSessionFullState), nicht über generisches HTTP-GET.
       // Der Marker `custom: 'dpd'` sagt dem Loop weiter unten: nicht requestClient,
-      // sondern fetchDPDParcels() aufrufen. Rest der Pipeline (cleanupProvider,
-      // mergeProviderJson, json2iob.parse, setState 'dpd.json') bleibt identisch.
+      // sondern fetchDPDParcels() aufrufen.
       dpd: [
         { path: 'dpd', custom: 'dpd' },
       ],
@@ -1955,9 +1955,10 @@ class Parcel extends utils.Adapter {
       // über den eigenen SOAP-Fetch weiter oben) hier überspringen.
       if (!statusArrays[id]) continue;
       for (const element of statusArrays[id]) {
+        if (element.path === 'dhl' && dataDhl === null) continue;
         // Custom-Fetch: statt requestClient wird der Provider-eigene
         // Fetch aufgerufen, das Ergebnis läuft aber durch dieselbe .then()-Pipeline
-        // (cleanupProvider → mergeProviderJson → json2iob.parse → setState).
+        // wie die anderen Anbieter.
         const requestFn = element.custom === '17track'
           ? async () => ({ data: { data: await this.fetch17TParcels() } })
           : element.custom === 'dpd'
@@ -2006,8 +2007,8 @@ class Parcel extends utils.Adapter {
               // Neues Backend (glsnxt.com/api/v1/trackings) liefert { trackings: [...], pageInfo: {...} }
               // Jedes Tracking: { id, trackingReference, parcelNumber, name, parcelIcon, deliveryDirection,
               //                    deliveredAt, latestStatusText, unlocked, hasDeliveryAttemptFailed, addedAt, ... }
-              const parcels = Array.isArray(res.data && res.data.trackings) ? res.data.trackings : [];
-              data = { sendungen: parcels };
+              if (!Array.isArray(res.data.trackings)) return;
+              data = { sendungen: res.data.trackings };
             }
             if (id === 'ups') {
               for (const parcel of res.data.response.shipments) {
@@ -2025,21 +2026,14 @@ class Parcel extends utils.Adapter {
                   parcel.id = parcel.shipmentId || parcel.externalId;
                 }
                 data = { sendungen: shipments };
-                this.hermesLiveTracking.setShipments(shipments);
               } catch {
                 this.log.warn('Hermes response incomplete cannot parse result');
                 return;
               }
             }
-            const forceIndex = true;
-            const preferedArrayName = null;
-            // filter archive message
-            if (id === 'dhl' && data.sendungen) {
-              const trackingList = [];
-              data.sendungen = data.sendungen.filter((sendung) => {
-                trackingList.push(sendung.id);
-                return sendung.sendungsinfo.sendungsliste !== 'ARCHIVIERT';
-              });
+            if (element.path === 'dhl') {
+              if (!Array.isArray(data.sendungen) || data.sendungen.some((shipment) => !shipment?.sendungsinfo)) return;
+              data.sendungen = data.sendungen.filter((shipment) => shipment.sendungsinfo.sendungsliste !== 'ARCHIVIERT');
             }
             //activate briefe token
             if (element.path === 'dhl.briefe' && res.data.grantToken) {
@@ -2047,13 +2041,19 @@ class Parcel extends utils.Adapter {
               await this.sleep(1000);
             }
             if (data) {
-              await this.cleanupProvider(id, data);
               this.mergeProviderJson(id, data);
-              this.json2iob.parse(element.path, data, {
-                forceIndex: forceIndex,
-                preferedArrayName: preferedArrayName,
-                dontSaveCreatedObjects: true,
-              });
+              if (id === 'hermes') {
+                await this.hermesLiveTracking.syncShipments(data.sendungen);
+              } else if (element.path === 'dhl.briefe') {
+                await this.cleanupLetterAdvices(data);
+                this.json2iob.parse(element.path, data, { forceIndex: true, dontSaveCreatedObjects: true });
+              } else if (id === '17track') {
+                await syncShipmentObjects(this, '17t', data.accepted);
+              } else if (id === '17tuser') {
+                await syncShipmentObjects(this, '17tuser', data);
+              } else {
+                await syncShipmentObjects(this, element.path, data.sendungen);
+              }
               data && this.setState(element.path + '.json', JSON.stringify(data), true);
             }
           })
@@ -2124,9 +2124,8 @@ class Parcel extends utils.Adapter {
     }
     this.setState('inDeliveryCountJson', JSON.stringify(inDeliveryJson), true);
   }
-  async cleanupProvider(id, data) {
-    //eslint-disable-next-line
-    if (id === 'dhl' && data.hasOwnProperty('grantToken')) {
+  async cleanupLetterAdvices(data) {
+    if (Object.hasOwn(data, 'grantToken')) {
       await this.delObjectAsync('dhl.briefe', { recursive: true });
       await this.setObjectNotExistsAsync('dhl.briefe.json', {
         type: 'state',
@@ -2139,24 +2138,6 @@ class Parcel extends utils.Adapter {
         },
         native: {},
       });
-    }
-    if ((id === 'dhl' || id === 'dpd' || id === 'amz' || id === 'gls' || id === 'ups' || id === 'hermes') && data && data.sendungen) {
-      const states = await this.getStatesAsync(id + '.sendungen*.id');
-      const sendungsArray = data.sendungen.map((sendung) => {
-        return sendung.id;
-      });
-      for (const sendungsIdKey in states) {
-        const index = Object.keys(states).indexOf(sendungsIdKey);
-        if (states[sendungsIdKey]) {
-          const sendungsId = states[sendungsIdKey].val;
-          if (sendungsArray[index] !== sendungsId) {
-            const idArray = sendungsIdKey.split('.');
-            idArray.pop();
-            this.log.debug('deleting ' + sendungsIdKey);
-            await this.delObjectAsync(idArray.join('.'), { recursive: true });
-          }
-        }
-      }
     }
   }
   async mergeProviderJson(id, data) {
@@ -2688,7 +2669,10 @@ class Parcel extends utils.Adapter {
   }
   async getAmazonPackages() {
     this.log.debug('Get Amazon Packages');
+    /** @type {{sendungen: Array<{id: string, name: string, status: string, detailedState: Record<string, any>}>}} */
     const amzResult = { sendungen: [] };
+    const shipmentKeys = [];
+    let complete = true;
 
     await this.loginAmz();
     let orders = await this.getAmazonOrders();
@@ -2700,9 +2684,6 @@ class Parcel extends utils.Adapter {
       return;
     }
     this.log.debug('Found ' + orders.length + ' Amazon Orders');
-    if (orders.length === 0) {
-      // this.log.debug(res.data);
-    }
     for (const order of orders) {
       if (order.url.indexOf('http') === -1) {
         order.url = 'https://www.amazon.de' + order.url;
@@ -2857,7 +2838,9 @@ class Parcel extends utils.Adapter {
         });
 
       if (element) {
-        const orderId = qs.parse(order.url).orderId;
+        const orderParams = new URL(order.url).searchParams;
+        const orderId = orderParams.get('orderId');
+        shipmentKeys.push(amazonShipmentKey(element, orderParams));
         element.name = order.desc;
         if (!element.name && orderId) {
           element.name = orderId;
@@ -2867,10 +2850,12 @@ class Parcel extends utils.Adapter {
         }
         this.log.debug(JSON.stringify(element));
         amzResult.sendungen.push(element);
+      } else {
+        complete = false;
       }
     }
 
-    this.json2iob.parse('amazon', amzResult, { forceIndex: true });
+    await syncShipmentObjects(this, 'amazon', amzResult.sendungen, { keys: shipmentKeys, prune: complete });
 
     this.mergeProviderJson('amz', amzResult);
     await this.setStateAsync('auth.cookie', JSON.stringify(this.cookieJar.toJSON()), true);
@@ -2921,7 +2906,7 @@ class Parcel extends utils.Adapter {
           return;
         }
         const document = dom.window.document;
-        const elements = [];
+        const elements = new Map();
         const orders = document.querySelectorAll('.order-card.js-order-card');
 
         for (const order of orders) {
@@ -2929,27 +2914,19 @@ class Parcel extends utils.Adapter {
             '.a-fixed-right-grid-col.a-col-left .a-fixed-left-grid-col.a-col-right div:first-child .a-link-normal',
           );
           const desc = descHandle ? descHandle.textContent.replace(/\n */g, '') : '';
-          let url = order.querySelector('.track-package-button a')
-            ? order.querySelector('.track-package-button a').getAttribute('href')
-            : '';
-          if (!url) {
-            const allLinks = order.querySelectorAll('.a-button-inner a');
-            for (const link of allLinks) {
-              if (link.textContent.includes('Lieferung verfolgen')) {
-                url = link.getAttribute('href');
-              }
-            }
+          let links = [
+            ...order.querySelectorAll('.track-package-button a[href]'),
+            ...Array.from(order.querySelectorAll('.a-button-inner a[href]')).filter((link) => link.textContent.includes('Lieferung verfolgen')),
+          ];
+          if (!links.length) {
+            links = Array.from(order.querySelectorAll('.yohtmlc-shipment-level-connections .a-button-inner a[href]'));
           }
-          if (!url) {
-            url = order.querySelector('.yohtmlc-shipment-level-connections .a-button-inner a')
-              ? order.querySelector('.yohtmlc-shipment-level-connections .a-button-inner a').getAttribute('href')
-              : '';
-          }
-          if (url) {
-            elements.push({ desc: desc, url: url });
+          for (const link of links) {
+            const url = link.getAttribute('href');
+            if (url && !elements.has(url)) elements.set(url, { desc, url });
           }
         }
-        return elements;
+        return [...elements.values()];
       })
       .catch((error) => {
         this.log.error('Failed to get Amazon Orders');
