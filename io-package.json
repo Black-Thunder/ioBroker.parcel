@@ -187,6 +187,7 @@
     "hermesActive": true,
     "hermesLiveTrackingActive": false,
     "hermesLiveTrackingZipCode": "",
+    "reweZipCode": "",
     "hermesLiveTrackingInterval": 60,
     "t17Active": true,
     "t17ApiActive": true,
