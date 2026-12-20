@@ -26,6 +26,7 @@ const { classifyGlsDeliveryStatus } = require('./lib/glsStatus');
 const { getTrackingUrl, parseTrackingPage } = require('./lib/abokiste');
 const { HermesLiveTracking } = require('./lib/hermesLiveTracking');
 const { amazonShipmentKey, syncShipmentObjects } = require('./lib/shipmentObjects');
+const { Rewe } = require('./lib/rewe');
 const { createHtmlDom } = require('./lib/htmlDom');
 
 const track17UserLoginUrl = 'https://user.17track.net/user-api/v1/sign-in-by-password';
@@ -209,6 +210,8 @@ class Parcel extends utils.Adapter {
     this.reLoginTimeout = null;
     this.refreshTokenTimeout = null;
     await this.createAbokisteStates();
+    this.rewe = new Rewe(this);
+    await this.rewe.initialize();
     this.abokisteStatesReady = true;
     this.abokisteFirstStart = true;
     this.subscribeStates('*');
@@ -217,6 +220,7 @@ class Parcel extends utils.Adapter {
     await Promise.all([
       this.updateProvider(),
       this.refreshAbokiste().finally(() => { this.abokisteFirstStart = false; }),
+      this.rewe.refresh(true),
     ]);
     this.updateInterval = setInterval(async () => {
       this.firstStart = false;
@@ -1760,8 +1764,9 @@ class Parcel extends utils.Adapter {
     await this.setStateAsync('abokiste.status', status, true);
     await this.setStateAsync('abokiste.remainingStops', currentTracking?.remainingStops ?? null, true);
     if (!this.abokisteStatesReady) return;
+    this.abokisteConnected = Boolean(currentTracking);
     if (Object.keys(this.sessions).length === 0) {
-      this.setState('info.connection', Boolean(currentTracking), true);
+      this.setState('info.connection', Boolean(currentTracking || this.rewe?.connected), true);
     }
 
     if (currentTracking?.phase === 'delivered') {
@@ -2103,12 +2108,12 @@ class Parcel extends utils.Adapter {
   publishProviderStates() {
     if (!this.providerResults) return;
     let { shipments, byId, inDelivery, notDelivered } = this.providerResults;
-    const abokiste = this.abokisteShipment;
-    if (abokiste) {
-      shipments = [...shipments, abokiste];
-      byId = { ...byId, [abokiste.id]: abokiste };
-      if (abokiste.inDelivery) inDelivery = [...inDelivery, abokiste];
-      if (abokiste.delivery_status !== this.delivery_status.DELIVERED) notDelivered = [...notDelivered, abokiste];
+    for (const entry of [this.abokisteShipment, this.rewe?.shipment]) {
+      if (!entry) continue;
+      shipments = [...shipments, entry];
+      byId = { ...byId, [entry.id]: entry };
+      if (entry.inDelivery) inDelivery = [...inDelivery, entry];
+      if (!entry.finishedOrder && entry.delivery_status !== this.delivery_status.DELIVERED) notDelivered = [...notDelivered, entry];
     }
 
     this.log.debug('Write states');
@@ -2405,7 +2410,15 @@ class Parcel extends utils.Adapter {
         const sendInstances = this.config.sendToInstance.replace(/ /g, '').split(',');
         const sendUser = this.config.sendToUser.replace(/ /g, '').split(',');
         for (const sendInstance of sendInstances) {
-          let text = '📦 ' + sendungen[id].source + ' ' + sendungen[id].name + '\n' + sendungen[id].status;
+          let message = sendungen[id].status;
+          if (sendungen[id].source === 'REWE' && !sendungen[id].finishedOrder) {
+            const { remainingStops, eta } = sendungen[id];
+            if (remainingStops != null) message += '\nKunden vor dir: ' + remainingStops;
+            if (eta) message += '\nAnkunft ca. ' + new Date(eta).toLocaleTimeString('de-DE', {
+              timeZone: 'Europe/Berlin', hour: '2-digit', minute: '2-digit',
+            }) + ' Uhr';
+          }
+          let text = '📦 ' + sendungen[id].source + ' ' + sendungen[id].name + '\n' + message;
           if (sendUser.length > 0) {
             for (const user of sendUser) {
               if (sendInstance.includes('pushover')) {
@@ -2444,11 +2457,12 @@ class Parcel extends utils.Adapter {
                 if (name != null && name.replace) {
                   name = name.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
                 }
-                let status = sendungen[id].status;
+                let status = message;
                 if (status != null && status.replace) {
                   status = status.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
                 }
-                text = '📦 <a href="' + url + '">' + sendungen[id].source + '</a> ' + name + '\n' + status;
+                const source = url ? '<a href="' + url + '">' + sendungen[id].source + '</a>' : sendungen[id].source;
+                text = '📦 ' + source + ' ' + name + '\n' + status;
                 await this.sendToAsync(sendInstance, { user: user, text: text, disable_web_page_preview: true, parse_mode: 'HTML' });
               } else {
                 await this.sendToAsync(sendInstance, { user: user, text: text });
@@ -2923,7 +2937,10 @@ class Parcel extends utils.Adapter {
           }
           for (const link of links) {
             const url = link.getAttribute('href');
-            if (url && !elements.has(url)) elements.set(url, { desc, url });
+            if (!url || elements.has(url)) continue;
+            // The shipment action area also contains review and return buttons.
+            if (/^(?:https?:\/\/[^/]+)?\/(?:review\/review-your-purchases|spr\/returns\/prep)\/?(?:[?#]|$)/i.test(url)) continue;
+            elements.set(url, { desc, url });
           }
         }
         return [...elements.values()];
@@ -3090,6 +3107,7 @@ class Parcel extends utils.Adapter {
    */
   async onUnload(callback) {
     try {
+      this.rewe?.stop();
       this.hermesLiveTracking?.stop();
       this.abokisteStatesReady = false;
       this.setAbokistePolling(false);
@@ -3127,6 +3145,11 @@ class Parcel extends utils.Adapter {
    * @param {ioBroker.State | null | undefined} state
    */
   async onStateChange(id, state) {
+    if (id === this.namespace + '.rewe.trackingLink') {
+      if (state?.ack && state.val === '' && state.from === 'system.adapter.' + this.namespace) return;
+      await this.rewe?.refresh();
+      return;
+    }
     if (id === this.namespace + '.abokiste.trackingLink') {
       if (state?.ack && state.val === '' && state.from === 'system.adapter.' + this.namespace) return;
       this.setAbokistePolling(false);
@@ -3136,7 +3159,7 @@ class Parcel extends utils.Adapter {
     if (state) {
       if (!state.ack) {
         if (id.split('.')[2] === 'refresh') {
-          await Promise.all([this.updateProvider(), this.refreshAbokiste()]);
+          await Promise.all([this.updateProvider(), this.refreshAbokiste(), this.rewe?.refresh()]);
           return;
         }
         if (id.split('.')[2] === '17t') {

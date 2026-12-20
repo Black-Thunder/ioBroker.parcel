@@ -118,6 +118,35 @@ Hermes offers live tracking for selected shipments through its undocumented webs
 Availability, response formats and rate limits can change. If address verification fails,
 check the configured recipient postal code. Restart the instance after correcting it.
 
+### REWE Lieferservice
+
+Enter the five-digit delivery postal code under **REWE Lieferservice** in the instance
+settings. The default is empty. Write the order number (e.g. `B-123-ABC-456`) or the full
+`https://wannkommt.rewe.de/B-123-ABC-456` link to `parcel.0.rewe.trackingLink`.
+Each instance tracks one order without a REWE login. Tracking starts immediately and
+repeats every five minutes independently of the general interval. An empty link or
+missing postal code disables requests. After a rejected postal code, unknown order or
+rate limit, correct the settings or order and use `refresh` to retry.
+
+The following read-only states are available under `parcel.0.rewe`. Times use ISO 8601
+in UTC. Missing measurements are `null`.
+
+- `status` shows the German delivery status or an error. `orderStatusList` contains
+  status codes and timestamps as JSON. `finishedOrder` indicates completion.
+- `timeSlotStart` and `timeSlotEnd` are the booked window. `expectedArrivalStart`,
+  `expectedArrivalEnd` and `eta` show the current forecast. `delayClass` is REWE's delay category.
+- `remainingStops` counts customers ahead of you, including a possible value of zero.
+- `isBikeTour` indicates bicycle delivery. `showDriver` indicates whether REWE has
+  shared a position. Only then are `driverLatitude` and `driverLongitude` populated.
+- `orderValue` is the order total in euros. Restrict access to sensitive states,
+  including the tracking link and coordinates. The adapter does not store the delivery address.
+
+REWE appears in the shared shipment lists. Status change notifications include the
+customer count and estimated arrival in Berlin time when available. A temporary fetch
+error clears the detail states and keeps the last shipment in the lists without live data.
+Delivery or cancellation stops polling and clears the link. The final result remains
+visible until a new order, an explicit clear or an adapter restart.
+
 ### Abokiste (Biodeliver)
 
 Paste the full `https://sendungsverfolgung.biodeliver.de/?s=…` link into
