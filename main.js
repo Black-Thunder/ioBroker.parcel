@@ -2937,7 +2937,10 @@ class Parcel extends utils.Adapter {
           }
           for (const link of links) {
             const url = link.getAttribute('href');
-            if (url && !elements.has(url)) elements.set(url, { desc, url });
+            if (!url || elements.has(url)) continue;
+            // The shipment action area also contains review and return buttons.
+            if (/^(?:https?:\/\/[^/]+)?\/(?:review\/review-your-purchases|spr\/returns\/prep)\/?(?:[?#]|$)/i.test(url)) continue;
+            elements.set(url, { desc, url });
           }
         }
         return [...elements.values()];
